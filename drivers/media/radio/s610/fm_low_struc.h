@@ -206,6 +206,7 @@ enum fm_host_rds_errors_enum {
 
 #define RDS_MEM_MAX_THRESH	(48)
 #define RDS_MEM_MAX_THRESH_PARSER	(100)
+#define RDS_PARSER_OUT_SIZE	(128)
 
 enum fm_host_rds_data_enum {
 	HOST_RDS_DATA_BLKTYPE_POSI	= 0,

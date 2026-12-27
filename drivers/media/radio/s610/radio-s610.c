@@ -16,6 +16,7 @@
  * General Public License for more details.
  *
  */
+#include <linux/capability.h>
 #include <linux/clk.h>
 #include <linux/clkdev.h>
 #include <linux/clk-provider.h>
@@ -87,7 +88,6 @@ static int fm_clk_prepare(struct s610_radio *radio);
 static int fm_clk_enable(struct s610_radio *radio);
 static void fm_clk_unprepare(struct s610_radio *radio);
 static void fm_clk_disable(struct s610_radio *radio);
-static void fm_clk_put(struct s610_radio *radio);
 
 signed int shared_fm_open_cnt;
 
@@ -457,6 +457,11 @@ static int s610_radio_g_tuner(struct file *file, void *priv,
 	strlcpy(tuner->name, "FM", sizeof(tuner->name));
 
 	tuner->rxsubchans = V4L2_TUNER_SUB_RDS;
+	/* status is sampled at the last tune/seek */
+	if (radio->low->fm_state.status & STATUS_MASK_STEREO)
+		tuner->rxsubchans |= V4L2_TUNER_SUB_STEREO;
+	else
+		tuner->rxsubchans |= V4L2_TUNER_SUB_MONO;
 	tuner->capability |= V4L2_TUNER_CAP_RDS
 			| V4L2_TUNER_CAP_RDS_BLOCK_IO
 			| V4L2_TUNER_CAP_FREQ_BANDS;
@@ -917,7 +922,17 @@ again:
 	/* seek cancel status */
 	if (radio->seek_status == FM_TUNER_STOP_SEARCH_MODE) {
 		dev_info(radio->dev, ">>> rev seek cancel");
+		radio->irq_mask = intr_flag;
 		return -ENODATA;
+	}
+
+	if (!timeleft) {
+		dev_err(radio->dev, "seek timed out\n");
+		low_set_tuner_mode(radio, FM_TUNER_STOP_SEARCH_MODE);
+		radio->irq_mask = intr_flag;
+		radio->seek_freq = 0;
+		radio->wrap_around = 0;
+		return -ETIMEDOUT;
 	}
 
 	FDEBUG(radio,
@@ -1010,11 +1025,14 @@ static int s610_radio_s_hw_freq_seek(struct file *file, void *priv,
 			"%s(): upward:%d, warp: %d, spacing: %d\n",  __func__,
 		seek->seek_upward, seek->wrap_around, seek->spacing);
 
+	/* core lock is not held so that SEEK_CANCEL can get in */
+	if (!mutex_trylock(&radio->seek_lock))
+		return -EBUSY;
 	if (!wake_lock_active(&radio->wakelock))
 		wake_lock(&radio->wakelock);
-
 	ret = fm_rx_seek(radio, seek->seek_upward, seek->wrap_around,
 			seek_spacing, seek_low, seek_hi);
+	mutex_unlock(&radio->seek_lock);
 	if (ret < 0)
 		dev_err(radio->v4l2dev.dev, "RX seek failed - %d\n", ret);
 
@@ -1364,15 +1382,25 @@ static int s610_radio_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_S610_CH_BAND:
 		FDEBUG(radio, "%s(), ctrl->val: 0x%08X, ret : %d\n", __func__, ctrl->val);
+		if ((ctrl->val & 0xF) >= ARRAY_SIZE(region_configs)) {
+			ret = -EINVAL;
+			break;
+		}
 		radio_region = (ctrl->val & 0xF);
 		radio->radio_region = (ctrl->val & 0xF);
 		if (radio_region == 2) {
-			payload = ((ctrl->val & 0xFFF0) >> 4) * 50;
-			if (s610_radio_freq_is_inside_of_the_band(payload, radio_region))
-				region_configs[radio_region].bot_freq = payload;
-			payload = ((ctrl->val & 0xFFF0000) >> 16) * 50;
-			if (s610_radio_freq_is_inside_of_the_band(payload, radio_region))
-				region_configs[radio_region].top_freq = payload;
+			/* kHz values do not fit in the u16 payload */
+			u32 bot = ((ctrl->val & 0xFFF0) >> 4) * 50;
+			u32 top = ((ctrl->val & 0xFFF0000) >> 16) * 50;
+
+			if (bot < 76000 || bot > 108000)
+				bot = region_configs[radio_region].bot_freq;
+			if (top < 76000 || top > 108000)
+				top = region_configs[radio_region].top_freq;
+			if (bot < top) {
+				region_configs[radio_region].bot_freq = bot;
+				region_configs[radio_region].top_freq = top;
+			}
 		}
 		fm_set_band(radio, radio_region);
 		FDEBUG(radio, "%s(), BAND val:%d, ret : %d\n",
@@ -1471,6 +1499,15 @@ static int s610_radio_s_ctrl(struct v4l2_ctrl *ctrl)
 			__func__, ctrl->val,  ret);
 		break;
 	case V4L2_CID_S610_REG_RW:
+		/* v4l2_ctrl_handler_setup() replays this on every open */
+		if (!radio->speedy_reg_addr)
+			break;
+		/* no error here: it would abort the control setup */
+		if (!capable(CAP_SYS_RAWIO)) {
+			dev_warn_ratelimited(radio->dev,
+				"REG_RW write needs CAP_SYS_RAWIO\n");
+			break;
+		}
 #if defined(CONFIG_RADIO_S610)
 		if ((radio->speedy_reg_addr >= FM_SPEEDY_ADDR_MIN)
 				&& (radio->speedy_reg_addr <= FM_SPEEDY_ADDR_MAX))
@@ -1607,11 +1644,11 @@ static int s610_radio_fops_open(struct file *file)
 
 	FUNC_ENTRY(radio);
 
-	shared_fm_open_cnt++;
+	mutex_lock(&radio->lock);
 
 	ret = v4l2_fh_open(file);
 	if (ret)
-		return ret;
+		goto out_unlock;
 
 	if (v4l2_fh_is_singular_file(file)) {
 #ifdef CONFIG_SCSC_FM
@@ -1620,7 +1657,7 @@ static int s610_radio_fops_open(struct file *file)
 		if (ret < 0) {
 			dev_err(radio->v4l2dev.dev,
 				"mx250_fm_request() failed with err %d\n", ret);
-			return ret;
+			goto err_fh;
 		}
 #endif /* CONFIG_SCSC_FM */
 
@@ -1649,7 +1686,8 @@ static int s610_radio_fops_open(struct file *file)
 			if (ret < 0) {
 				dev_err(radio->v4l2dev.dev,
 					"audio get_sync not work: not suspend %d\n", ret);
-				goto err_open;
+				pm_runtime_put_noidle(radio->a_dev);
+				goto err_scsc;
 			}
 
 #if defined(CONFIG_SOC_EXYNOS7885) || defined(CONFIG_SOC_EXYNOS9610)
@@ -1670,7 +1708,8 @@ static int s610_radio_fops_open(struct file *file)
 		if (ret < 0) {
 			dev_err(radio->v4l2dev.dev,
 				"get_sync failed with err %d\n", ret);
-			goto err_open;
+			pm_runtime_put_noidle(radio->dev);
+			goto err_audio;
 		}
 
 		fmspeedy_wakeup();
@@ -1681,7 +1720,7 @@ static int s610_radio_fops_open(struct file *file)
 		if (ret < 0) {
 			dev_err(radio->v4l2dev.dev,
 				"Failed to init reg for initial struc\n");
-			goto err_open;
+			goto err_pm;
 		}
 
 		/* Booting fm */
@@ -1689,7 +1728,7 @@ static int s610_radio_fops_open(struct file *file)
 		if (ret < 0) {
 			dev_err(radio->v4l2dev.dev,
 				"Failed to set reg for FM boot\n");
-			goto err_open;
+			goto err_pm;
 		}
 
 		fm_prepare(radio);
@@ -1699,7 +1738,7 @@ static int s610_radio_fops_open(struct file *file)
 		if (ret < 0) {
 			dev_err(radio->v4l2dev.dev,
 				"Failed to write reg for power on\n");
-			goto err_open;
+			goto err_boot;
 		}
 
 		ret = s610_radio_pretune(radio);
@@ -1723,6 +1762,10 @@ static int s610_radio_fops_open(struct file *file)
 		v4l2_ctrl_handler_setup(&radio->ctrl_handler);
 	}
 
+	shared_fm_open_cnt++;
+	ret = 0;
+	mutex_unlock(&radio->lock);
+
 	FUNC_EXIT(radio);
 
 	return ret;
@@ -1731,17 +1774,35 @@ power_down:
 	s610_core_set_power_state(radio,
 			S610_POWER_DOWN);
 
-err_open:
+err_boot:
+	fm_power_off();
+err_pm:
+	pm_runtime_put_sync(radio->dev);
+err_audio:
+#ifdef USE_AUDIO_PM
+	if (radio->a_dev)
+		pm_runtime_put_sync(radio->a_dev);
+#endif /* USE_AUDIO_PM */
+err_scsc:
 #if defined(CONFIG_SOC_EXYNOS7885)
 	exynos_pmu_shared_reg_disable();
 #endif /* defined(CONFIG_SOC_EXYNOS7885) */
 	s610_core_unlock(radio->core);
+#ifdef USE_FM_LNA_ENABLE
+	if ((radio->without_elna != 1) && (radio->elna_gpio != -EINVAL))
+		set_eLNA_gpio(radio, GPIO_LOW);
+#endif /* USE_FM_LNA_ENABLE */
+#ifdef CONFIG_SCSC_FM
+	mx250_fm_release();
+err_fh:
+#endif /* CONFIG_SCSC_FM */
 	v4l2_fh_release(file);
+out_unlock:
+	mutex_unlock(&radio->lock);
 
 	FUNC_EXIT(radio);
 
 	return ret;
-
 }
 
 static int s610_radio_fops_release(struct file *file)
@@ -1751,8 +1812,21 @@ static int s610_radio_fops_release(struct file *file)
 
 	FUNC_ENTRY(radio);
 
+	mutex_lock(&radio->lock);
+
 	if (v4l2_fh_is_singular_file(file)) {
 		s610_core_lock(radio->core);
+
+		/* Stop all deferred work before the hardware goes away */
+		radio->rds_flag = FM_RDS_DISABLE;
+#ifdef	RDS_POLLING_ENABLE
+		cancel_delayed_work_sync(&radio->dwork_rds_poll);
+#endif	/*RDS_POLLING_ENABLE*/
+		/* tune and sig2 works can requeue each other */
+		cancel_delayed_work_sync(&radio->dwork_tune);
+		cancel_delayed_work_sync(&radio->dwork_sig2);
+		cancel_delayed_work_sync(&radio->dwork_tune);
+
 		s610_core_set_power_state(radio, S610_POWER_DOWN);
 
 		/* Speedy master interrupt disable */
@@ -1761,18 +1835,12 @@ static int s610_radio_fops_release(struct file *file)
 		/* FM demod power off */
 		fm_power_off();
 
-		cancel_delayed_work_sync(&radio->dwork_sig2);
-		cancel_delayed_work_sync(&radio->dwork_tune);
-
 #ifdef	ENABLE_RDS_WORK_QUEUE
 		cancel_work_sync(&radio->work);
 #endif	/*ENABLE_RDS_WORK_QUEUE*/
 #ifdef	IDLE_POLLING_ENABLE
 		fm_idle_periodic_cancel((unsigned long) radio);
 #endif	/*IDLE_POLLING_ENABLE*/
-#ifdef	RDS_POLLING_ENABLE
-		fm_rds_periodic_cancel((unsigned long) radio);
-#endif	/*RDS_POLLING_ENABLE*/
 /*#ifdef	ENABLE_IF_WORK_QUEUE*/
 /*		cancel_work_sync(&radio->if_work);*/
 /*#endif*/	/*ENABLE_IF_WORK_QUEUE*/
@@ -1826,6 +1894,7 @@ static int s610_radio_fops_release(struct file *file)
 	ret = v4l2_fh_release(file);
 
 	shared_fm_open_cnt--;
+	mutex_unlock(&radio->lock);
 
 	return ret;
 }
@@ -1840,10 +1909,13 @@ static ssize_t s610_radio_fops_read(struct file *file, char __user *buf,
 
 	FUNC_ENTRY(radio);
 
+	if ((file->f_flags & O_NONBLOCK) && !atomic_read(&radio->is_rds_new))
+		return -EAGAIN;
+
 	ret = wait_event_interruptible(radio->core->rds_read_queue,
 			atomic_read(&radio->is_rds_new));
 	if (ret < 0)
-		return -EINTR;
+		return ret;
 
 	if (!atomic_read(&radio->is_rds_new)) {
 		radio->rds_new_stat++;
@@ -1863,23 +1935,30 @@ static ssize_t s610_radio_fops_read(struct file *file, char __user *buf,
 		rds_max_thresh = RDS_MEM_MAX_THRESH;
 
 	/* Turn on RDS mode */
-	memset(radio->rds_buf, 0, 480);
+	memset(radio->rds_buf, 0, sizeof(radio->rds_buf));
 
 	rsize = rds_max_thresh;
 	rsize = min(rsize, count);
+	/* the ring buffer can hold more than rds_buf does */
+	rsize = min(rsize, sizeof(radio->rds_buf));
 
 	blocks = rsize/FM_RDS_BLK_SIZE;
 
+	/* the poll work fills the ring buffer under slock */
+	spin_lock_irq(&radio->slock);
 	ret = fm_read_rds_data(radio, radio->rds_buf,
 		(int)rsize, (u16 *)&blocks);
+	spin_unlock_irq(&radio->slock);
 	if (ret == 0) {
 		dev_err(radio->v4l2dev.dev, ">>> Failed to read rds mode\n");
 		goto read_unlock;
 	}
 
 	/* always transfer rds complete blocks */
-	if (copy_to_user(buf, &radio->rds_buf, rsize))
+	if (copy_to_user(buf, radio->rds_buf, rsize)) {
 		ret = -EFAULT;
+		goto read_unlock;
+	}
 
 	if (radio->rds_parser_enable) {
 		RDSEBUG(radio,
@@ -1941,7 +2020,7 @@ static unsigned int s610_radio_fops_poll(struct file *file,
 		poll_wait(file, &radio->core->rds_read_queue, pts);
 
 		if (atomic_read(&radio->is_rds_new))
-			ret = POLLIN | POLLRDNORM;
+			ret |= POLLIN | POLLRDNORM;
 	}
 
 	FDEBUG(radio, "POLL RET: 0x%x pwmode: %d freq: %d",
@@ -2080,7 +2159,7 @@ static struct device_node *exynos_audio_parse_dt(struct s610_radio *radio)
 
 static int s610_radio_probe(struct platform_device *pdev)
 {
-	unsigned long ret;
+	int ret;
 	struct s610_radio *radio;
 	struct v4l2_ctrl *ctrl;
 	const struct of_device_id *match;
@@ -2099,17 +2178,27 @@ static int s610_radio_probe(struct platform_device *pdev)
 
 	radio->core = devm_kzalloc(&pdev->dev, sizeof(struct s610_core),
 			GFP_KERNEL);
-	if (!radio->core) {
-		ret =  -ENOMEM;
-		goto alloc_err0;
-	}
+	if (!radio->core)
+		return -ENOMEM;
 
 	radio->low = devm_kzalloc(&pdev->dev, sizeof(struct s610_low),
 			GFP_KERNEL);
-	if (!radio->low) {
-		ret =  -ENOMEM;
-		goto alloc_err1;
-	}
+	if (!radio->low)
+		return -ENOMEM;
+#ifdef USE_FM_LNA_ENABLE
+	/* 0 is a valid GPIO number, so mark "no GPIO" explicitly */
+	radio->elna_gpio = -EINVAL;
+#endif /* USE_FM_LNA_ENABLE */
+
+#ifdef USE_RINGBUFF_API
+	radio->low->rds_buffer_mem = devm_kzalloc(&pdev->dev,
+			FM_RDS_MEM_SIZE_PARSER, GFP_KERNEL);
+	if (!radio->low->rds_buffer_mem)
+		return -ENOMEM;
+#endif /* USE_RINGBUFF_API */
+
+	if (radio_region < 0 || radio_region >= ARRAY_SIZE(region_configs))
+		radio_region = 0;
 
 	radio->dev = dev;
 	radio->pdev = pdev;
@@ -2117,16 +2206,16 @@ static int s610_radio_probe(struct platform_device *pdev)
 
 	ret = fm_clk_get(radio);
 	if (ret)
-		goto alloc_err2;
+		return ret;
 
 	ret = fm_clk_prepare(radio);
 	if (ret)
-		goto alloc_err2;
+		return ret;
 
 	ret = fm_clk_enable(radio);
 	if (ret) {
 		fm_clk_unprepare(radio);
-		goto alloc_err2;
+		return ret;
 	}
 
 	pm_runtime_set_active(dev);
@@ -2159,7 +2248,7 @@ static int s610_radio_probe(struct platform_device *pdev)
 	if (IS_ERR(radio->fmspeedy_base)) {
 		dev_err(&pdev->dev,
 			"Failed to request memory region\n");
-		ret = -EBUSY;
+		ret = PTR_ERR(radio->fmspeedy_base);
 		goto alloc_err4;
 	}
 
@@ -2284,14 +2373,8 @@ static int s610_radio_probe(struct platform_device *pdev)
 		goto exit;
 	}
 
-	/* register video device */
-	ret = video_register_device(&radio->videodev, VFL_TYPE_RADIO, -1);
-	if (ret < 0) {
-		dev_err(&pdev->dev, "Could not register video device\n");
-		goto exit;
-	}
-
 	mutex_init(&radio->lock);
+	mutex_init(&radio->seek_lock);
 	s610_core_lock_init(radio->core);
 
 	/*init_waitqueue_head(&radio->core->rds_read_queue);*/
@@ -2431,6 +2514,7 @@ skip_dual_clk_off:
 	if (!radio->vol_level_tmp) {
 		FDEBUG(radio,
 			"Mem alloc failed for Volume level num, Volume Level default setting\n");
+		radio->vol_num = FM_RX_VOLUME_GAIN_STEP;
 		goto skip_vol_sel;
 	}
 
@@ -2438,7 +2522,6 @@ skip_dual_clk_off:
 		radio->vol_level_tmp, radio->vol_num)) {
 		dev_err(radio->dev,
 			"Getting val-vol-level values failed, Volume Level default stting\n");
-		kfree(radio->vol_level_tmp);
 		radio->vol_num = FM_RX_VOLUME_GAIN_STEP;
 		goto skip_vol_sel;
 	}
@@ -2484,6 +2567,8 @@ skip_vol_sel:
 							"LNA_GPIO_EN");
 				if (ret)
 					gpio_set_value(radio->elna_gpio, GPIO_LOW);
+				else
+					radio->elna_requested = true;
 				dev_info(dev, "(%s) Enable elna_gpio control :%d\n",
 					__func__, gpio_get_value(radio->elna_gpio));
 			}
@@ -2493,18 +2578,28 @@ skip_vol_sel:
 	wake_lock_init(&radio->wakelock, WAKE_LOCK_SUSPEND, "fm_wake");
 	wake_lock_init(&radio->rdswakelock, WAKE_LOCK_SUSPEND, "fm_rdswake");
 
+	/* register last: userspace may open the node immediately */
+	ret = video_register_device(&radio->videodev, VFL_TYPE_RADIO, -1);
+	if (ret < 0) {
+		dev_err(&pdev->dev, "Could not register video device\n");
+		goto err_wakelock;
+	}
+
 	dev_info(&pdev->dev, ">>> end FM Radio probe.\n");
 	return 0;
 
-exit:
-	v4l2_ctrl_handler_free(radio->videodev.ctrl_handler);
-
-alloc_err4:
+err_wakelock:
+	wake_lock_destroy(&radio->wakelock);
+	wake_lock_destroy(&radio->rdswakelock);
 #ifdef USE_FM_LNA_ENABLE
-	if (radio->elna_gpio != -EINVAL)
+	if (radio->elna_requested)
 		gpio_free(radio->elna_gpio);
 #endif /*USE_FM_LNA_ENABLE*/
 
+exit:
+	v4l2_ctrl_handler_free(&radio->ctrl_handler);
+
+alloc_err4:
 	v4l2_device_unregister(&radio->v4l2dev);
 
 alloc_err3:
@@ -2514,15 +2609,6 @@ alloc_err3:
 	fm_clk_disable(radio);
 	fm_clk_unprepare(radio);
 
-alloc_err2:
-	kfree(radio->low);
-
-alloc_err1:
-	kfree(radio->core);
-
-alloc_err0:
-	kfree(radio);
-
 	return ret;
 }
 
@@ -2531,27 +2617,23 @@ static int s610_radio_remove(struct platform_device *pdev)
 	struct s610_radio *radio = platform_get_drvdata(pdev);
 
 	if (radio) {
-		fm_clk_disable(radio);
-		fm_clk_unprepare(radio);
-		fm_clk_put(radio);
+		video_unregister_device(&radio->videodev);
+		v4l2_ctrl_handler_free(&radio->ctrl_handler);
+		v4l2_device_unregister(&radio->v4l2dev);
 
+		/* clocks are already off if runtime suspended */
 		pm_runtime_disable(&pdev->dev);
+		if (!pm_runtime_status_suspended(&pdev->dev))
+			fm_clk_disable(radio);
+		fm_clk_unprepare(radio);
 		pm_runtime_set_suspended(&pdev->dev);
 
-		v4l2_ctrl_handler_free(radio->videodev.ctrl_handler);
-		video_unregister_device(&radio->videodev);
-		v4l2_device_unregister(&radio->v4l2dev);
 #ifdef USE_FM_LNA_ENABLE
-	if (radio->elna_gpio != -EINVAL)
-		gpio_free(radio->elna_gpio);
+		if (radio->elna_requested)
+			gpio_free(radio->elna_gpio);
 #endif /*USE_FM_LNA_ENABLE*/
 		wake_lock_destroy(&radio->wakelock);
 		wake_lock_destroy(&radio->rdswakelock);
-
-		kfree(radio->vol_level_tmp);
-		kfree(radio->low);
-		kfree(radio->core);
-		kfree(radio);
 	}
 
 	return 0;
@@ -2589,8 +2671,9 @@ static int fm_clk_get(struct s610_radio *radio)
 	}
 	radio->clk_ids[clk_count] = NULL;
 
+	/* one extra slot for the NULL terminator */
 	radio->clocks = (struct clk **) devm_kmalloc(dev,
-			clk_count * sizeof(struct clk *), GFP_KERNEL);
+			(clk_count + 1) * sizeof(struct clk *), GFP_KERNEL);
 	if (!radio->clocks) {
 		dev_err(dev, "%s: couldn't alloc\n", __func__);
 		return -ENOMEM;
@@ -2709,15 +2792,6 @@ static void fm_clk_disable(struct s610_radio *radio)
 #endif /* defined(CONFIG_SOC_EXYNOS9610) || defined(CONFIG_SOC_EXYNOS9630) || defined(CONFIG_SOC_EXYNOS3830) */
 }
 
-static void fm_clk_put(struct s610_radio *radio)
-{
-	int i;
-
-	for (i = 0; radio->clocks[i] != NULL; i++)
-		clk_put(radio->clocks[i]);
-
-}
-
 #ifdef CONFIG_PM
 static int fm_radio_runtime_suspend(struct device *dev)
 {
@@ -2736,9 +2810,7 @@ static int fm_radio_runtime_resume(struct device *dev)
 
 	FUNC_ENTRY(radio);
 
-	fm_clk_enable(radio);
-
-	return 0;
+	return fm_clk_enable(radio);
 }
 #endif
 
@@ -2778,9 +2850,7 @@ static struct platform_driver s610_radio_driver = {
 };
 static int __init init_s610_radio(void)
 {
-	platform_driver_register(&s610_radio_driver);
-
-	return 0;
+	return platform_driver_register(&s610_radio_driver);
 }
 
 static void __exit exit_s610_radio(void)

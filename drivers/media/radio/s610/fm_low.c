@@ -157,9 +157,6 @@ void fm_power_off(void)
 	fm_pwroff();
 
 	fm_aux_pll_off();
-
-	/* free RDS buffer */
-	kfree(gradio->low->rds_buffer_mem);
 }
 
 void fm_iclkaux_set(u32 data)
@@ -255,11 +252,8 @@ void fm_initialize(struct s610_radio *radio)
 	fm_set_blend_mute(radio);
 	fm_set_mute(TRUE);
 #ifdef	USE_RINGBUFF_API
-	/* Create the RDS buffer. */
-	if (radio->rds_parser_enable)
-		radio->low->rds_buffer_mem = kzalloc(FM_RDS_MEM_SIZE_PARSER, GFP_KERNEL);
-	else
-		radio->low->rds_buffer_mem = kzalloc(FM_RDS_MEM_SIZE, GFP_KERNEL);
+	/* Buffer is allocated once in probe */
+	memset(radio->low->rds_buffer_mem, 0, FM_RDS_MEM_SIZE_PARSER);
 
 	/* ringbuf init */
 	if (radio->rds_parser_enable)
@@ -1563,9 +1557,10 @@ int low_set_tuner_mode(struct s610_radio *radio, u16 value)
 	radio->low->fm_tuner_state.curr_search_down =
 			radio->low->fm_state.search_down;
 
+	/* set before the works are queued, they test it */
+	radio->seek_status = value;
 	fm_set_tuner_mode(radio);
 
-	radio->seek_status = value;
 	FDEBUG(radio, "%s(), seek_status:%d %d", __func__, radio->seek_status, value);
 
 	/* FM AGC config control */

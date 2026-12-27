@@ -437,6 +437,7 @@ struct s610_radio {
 	struct ringbuf_t rds_rb;
 	struct fm_rds_parser_info pi;
 	struct mutex	lock;
+	struct mutex	seek_lock;
 	struct workqueue_struct *work_queue;
 	struct workqueue_struct *if_work_queue;
 
@@ -476,6 +477,7 @@ struct s610_radio {
 	void __iomem *disaud_cmu_base;
 #ifdef USE_FM_LNA_ENABLE
 	int elna_gpio;
+	bool elna_requested;
 #endif /* USE_FM_EXTERN_PLL */
 	struct platform_device *pdev;
 	struct device *dev;

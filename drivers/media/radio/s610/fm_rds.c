@@ -145,21 +145,18 @@ void *ringbuf_memcpy_remove(struct ringbuf_t *dst, int count)
 	int bytes_used = ringbuf_bytes_used(dst);
 	const u8 *bufend = ringbuf_end(dst);
 	int nwritten = 0;
-	unsigned char *cls_start;
 
 	if (count > bytes_used)
 		return 0;
 
 	while (nwritten != count) {
-		n = MIN(bufend - dst->head, count - nwritten);
-		cls_start = dst->head - n;
-		memset(cls_start, 0, n);
+		/* wrap backwards before stepping below the buffer start */
+		if (dst->head == dst->buf)
+			dst->head = (u8 *)bufend;
+		n = MIN(dst->head - dst->buf, count - nwritten);
 		dst->head -= n;
+		memset(dst->head, 0, n);
 		nwritten += n;
-
-		/* wrap ? */
-		if (dst->head == bufend)
-			dst->head = dst->buf;
 	}
 
 	return dst->head;
@@ -1207,13 +1204,14 @@ void fm_rds_parser(struct fm_rds_parser_info *pi, u16 info, u8 blk_type, u8 err_
 void fm_rds_write_data_pi(struct s610_radio *radio,
 		struct fm_rds_parser_info *pi)
 {
-	u8 buf_ptr[RDS_MEM_MAX_THRESH_PARSER];
+	/* all pending events together need 120 bytes */
+	u8 buf_ptr[RDS_PARSER_OUT_SIZE];
 	u8 i, str_len;
 	int total_size = 0;
 	u16 usage;
 
 #ifdef USE_RINGBUFF_API
-	if (ringbuf_bytes_free(&radio->rds_rb) < RDS_MEM_MAX_THRESH_PARSER)	{
+	if (ringbuf_bytes_free(&radio->rds_rb) < RDS_PARSER_OUT_SIZE)	{
 		RDSEBUG(radio, ">>> ringbuff not free, wait..");
 		/*ringbuf_reset(&radio->rds_rb);*/
 		return;
@@ -1223,7 +1221,7 @@ void fm_rds_write_data_pi(struct s610_radio *radio,
 	return;
 #endif /* USE_RINGBUFF_API */
 
-	memset(buf_ptr, 0, RDS_MEM_MAX_THRESH_PARSER);
+	memset(buf_ptr, 0, sizeof(buf_ptr));
 
 	while (pi->rds_event) {
 		RDSEBUG(radio,
