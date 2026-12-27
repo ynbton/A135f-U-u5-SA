@@ -1,51 +1,170 @@
-name: Build Kernel
+name: Build Kernel (Neutron Clang + AnyKernel3)
 
 on:
   push:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      selinux:
+        description: 'SELinux mode'
+        type: choice
+        options: [enforcing, permissive]
+        default: enforcing
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
     steps:
-      - name: Checkout
+      - name: Checkout kernel
         uses: actions/checkout@v4
 
       - name: Install dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential bc bison flex libssl-dev \
-            zip unzip python3 git curl gcc-aarch64-linux-gnu
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            binutils-aarch64-linux-gnu gcc-aarch64-linux-gnu \
+            lz4 zstd cpio rsync xz-utils zip unzip curl git python3 patch
+
+      - name: Set up Neutron Clang
+        run: |
+          set -euo pipefail
+          TC_DIR="$HOME/toolchains/neutron-clang"
+          rm -rf "$TC_DIR"
+          mkdir -p "$TC_DIR"
+          cd "$TC_DIR"
+          curl -fsSLO "https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman"
+          chmod +x antman
+          ./antman -S
+          test -x "$TC_DIR/bin/clang"
+          echo "$TC_DIR/bin" >> "$GITHUB_PATH"
+          "$TC_DIR/bin/clang" --version | head -1
+
+      - name: Clean KernelSU leftovers
+        run: |
+          set -euo pipefail
+          D="arch/arm64/configs/physwizz_defconfig"
+          sed -i '/CONFIG_KSU/d;/^# CONFIG_KSU/d;/CONFIG_KPM/d;/^# CONFIG_KPM/d' "$D"
+          sed -i '/drivers\/kernelsu\/Kconfig/d' drivers/Kconfig
+          sed -i '/kernelsu/d' drivers/Makefile
+          rm -rf drivers/kernelsu
+          grep -n 'KSU\|KPM\|kernelsu' "$D" drivers/Kconfig drivers/Makefile || echo "clean"
+
+      - name: SELinux mode
+        run: |
+          set -euo pipefail
+          D="arch/arm64/configs/physwizz_defconfig"
+          sed -i '/CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE/d;/^# CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE/d' "$D"
+          if [ "${{ github.event.inputs.selinux || 'enforcing' }}" = "permissive" ]; then
+            echo 'CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE=y' >> "$D"
+          else
+            echo '# CONFIG_SECURITY_SELINUX_ALWAYS_PERMISSIVE is not set' >> "$D"
+          fi
+          grep -n 'SELINUX_ALWAYS' "$D"
+
+      - name: Configure kernel
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KCFLAGS="-w -Wno-error=sizeof-pointer-memaccess" \
+            PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=13 \
+            physwizz_defconfig
 
       - name: Build kernel
         run: |
+          set -euo pipefail
           export ARCH=arm64
-          export PLATFORM_VERSION=13
-          CLANG_DIR="$PWD/toolchain/clang/host/linux-x86/clang-r383902/bin"
-          export PATH="$CLANG_DIR:$PATH"
-
-          export CC=clang
-          export CLANG_TRIPLE=aarch64-linux-gnu-
           export CROSS_COMPILE=aarch64-linux-gnu-
-          export LD="$CLANG_DIR/ld.lld"
-          export AR=llvm-ar
-          export NM=llvm-nm
-          export OBJCOPY=llvm-objcopy
-          export OBJDUMP=llvm-objdump
-          export STRIP=llvm-strip
-          export KCFLAGS="--target=aarch64-linux-gnu"
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+            KCFLAGS="-w -Wno-error=sizeof-pointer-memaccess" \
+            PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=13 \
+            Image dtbs 2>&1 | tee build.log
 
-          make ARCH=arm64 physwizz_defconfig
-          make ARCH=arm64 -j$(nproc) 2>&1 | tee build.log
+      - name: Make dtb.img
+        run: |
+          set -euo pipefail
+          DTB="$(find arch/arm64/boot/dts -name 'exynos3830.dtb' | head -n1)"
+          test -n "$DTB" || { echo "::error::exynos3830.dtb not built"; exit 1; }
+          python3 - "$DTB" arch/arm64/boot/dtb.img <<'PY'
+          import sys, struct
+          dtb_path, out_path = sys.argv[1], sys.argv[2]
+          data = open(dtb_path, "rb").read()
+          with open(out_path, "wb") as f:
+              f.write(struct.pack("<8sII", b"DTBIMG\0\0", 1, len(data)))
+              f.write(data)
+          print(f"wrote {out_path} ({len(data)+16} bytes)")
+          PY
+          ls -l arch/arm64/boot/Image arch/arm64/boot/dtb.img
 
-      - name: Upload kernel image
+      - name: Package AnyKernel3
+        run: |
+          set -euo pipefail
+          BUILD_DATE="$(date +%Y-%m-%d)"
+          AK3_DIR="$GITHUB_WORKSPACE/AnyKernel3"
+          rm -rf "$AK3_DIR"
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git "$AK3_DIR"
+
+          cat > "$AK3_DIR/anykernel.sh" << 'AKEOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=PhysWizz Kernel - __DATE__ - __VERSION__
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=1
+          device.name1=
+          device.name2=
+          device.name3=
+          device.name4=
+          device.name5=
+          supported.versions=13,14,15,16,17
+          '; } # end properties
+
+          block=/dev/block/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+          . tools/ak3-core.sh;
+          split_boot;
+          flash_boot;
+          AKEOF
+
+          sed -i "s|__DATE__|${BUILD_DATE}|g; s|__VERSION__|4.19.198|g" "$AK3_DIR/anykernel.sh"
+          cp -f arch/arm64/boot/Image "$AK3_DIR/Image"
+          cp -f arch/arm64/boot/dtb.img "$AK3_DIR/dtb.img"
+
+          ZIP_NAME="PhysWizz-Kernel-${BUILD_DATE}.zip"
+          ZIP_OUT="$GITHUB_WORKSPACE/${ZIP_NAME}"
+          rm -f "$ZIP_OUT"
+          (cd "$AK3_DIR" && zip -r9 "$ZIP_OUT" . -x '.git*' '.gitignore' 'README.md')
+          ls -lh "$ZIP_OUT"
+          echo "ZIP_OUT=${ZIP_OUT}" >> "$GITHUB_ENV"
+
+      - name: Upload AnyKernel3 zip
         uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: kernel-image
+          name: PhysWizz-Kernel-AnyKernel3
+          path: ${{ env.ZIP_OUT }}
+          if-no-files-found: error
+
+      - name: Upload Image + dtb.img
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhysWizz-Kernel-Image
           path: |
             arch/arm64/boot/Image
-            arch/arm64/boot/Image.gz
-            arch/arm64/boot/Image.gz-dtb
-            build.log
+            arch/arm64/boot/dtb.img
+          if-no-files-found: error
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
