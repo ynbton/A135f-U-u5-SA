@@ -69,7 +69,7 @@ jobs:
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CLANG_TRIPLE=aarch64-linux-gnu-
-          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=0 \
             KCFLAGS="-w -Wno-error=sizeof-pointer-memaccess" \
             PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=13 \
             physwizz_defconfig
@@ -80,7 +80,7 @@ jobs:
           export ARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
           export CLANG_TRIPLE=aarch64-linux-gnu-
-          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=1 \
+          make -j"$(nproc)" ARCH=arm64 LLVM=1 LLVM_IAS=0 \
             KCFLAGS="-w -Wno-error=sizeof-pointer-memaccess" \
             PLATFORM_VERSION=13 ANDROID_MAJOR_VERSION=13 \
             Image dtbs 2>&1 | tee build.log
