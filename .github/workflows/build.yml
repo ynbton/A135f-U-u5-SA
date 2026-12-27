@@ -1,0 +1,47 @@
+name: Build Kernel
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bc bison flex libssl-dev \
+            zip unzip python3 git curl
+
+      - name: Build kernel
+        run: |
+          export ARCH=arm64
+          export PLATFORM_VERSION=13
+          export PATH="$PWD/toolchain/clang/host/linux-x86/clang-r383902/bin:$PATH"
+          export CC=clang
+          export LD=ld.lld
+          export AR=llvm-ar
+          export NM=llvm-nm
+          export OBJCOPY=llvm-objcopy
+          export OBJDUMP=llvm-objdump
+          export STRIP=llvm-strip
+          make ARCH=arm64 physwizz_defconfig
+          make ARCH=arm64 -j$(nproc) 2>&1 | tee build.log
+
+      - name: Upload kernel image
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-image
+          path: |
+            arch/arm64/boot/Image
+            arch/arm64/boot/Image.gz
+            arch/arm64/boot/Image.gz-dtb
+            arch/arm64/boot/dts/**/*.dtb
+            build.log
